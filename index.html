@@ -2,54 +2,79 @@
 <html lang="en">
 <head>
 <meta charset="UTF-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <title>Chess Genius Assistant</title>
 <style>
-  body{background:#202020;color:#eee;font-family:Segoe UI,Arial,sans-serif;display:flex;flex-direction:column;align-items:center;margin:0;padding:14px}
-  h1{font-size:20px;margin:4px 0 10px}
-  #wrap{display:flex;gap:20px;align-items:flex-start;flex-wrap:wrap;justify-content:center}
-  #board{display:grid;grid-template-columns:repeat(8,60px);grid-template-rows:repeat(8,60px);border:4px solid #555;user-select:none}
-  .sq{width:60px;height:60px;display:flex;align-items:center;justify-content:center;font-size:42px;cursor:pointer;position:relative;box-sizing:border-box}
+  :root{
+    --sq:clamp(38px,calc((100vw - 36px) / 8),64px);
+  }
+  *{box-sizing:border-box}
+  body{
+    background:#202020;color:#eee;font-family:Segoe UI,Arial,sans-serif;
+    display:flex;flex-direction:column;align-items:center;
+    margin:0;padding:max(12px,env(safe-area-inset-top)) 12px max(20px,env(safe-area-inset-bottom));
+    -webkit-text-size-adjust:100%
+  }
+  h1{font-size:clamp(18px,5vw,22px);margin:4px 0 10px;text-align:center}
+  #wrap{display:flex;gap:18px;align-items:flex-start;flex-wrap:wrap;justify-content:center;width:100%;max-width:980px}
+  #board{
+    display:grid;grid-template-columns:repeat(8,var(--sq));grid-template-rows:repeat(8,var(--sq));
+    border:4px solid #555;user-select:none;-webkit-user-select:none;
+    touch-action:manipulation;-webkit-tap-highlight-color:transparent
+  }
+  .sq{
+    width:var(--sq);height:var(--sq);display:flex;align-items:center;justify-content:center;
+    font-size:calc(var(--sq) * 0.68);cursor:pointer;position:relative;
+    touch-action:manipulation;-webkit-tap-highlight-color:transparent
+  }
   .light{background:#f0d9b5}.dark{background:#b58863}
-  .sel{box-shadow:inset 0 0 0 4px #ffd700}
-  .hintF{box-shadow:inset 0 0 0 4px #00c853}
-  .hintT{box-shadow:inset 0 0 0 4px #00c853}
-  .dot::after{content:'';position:absolute;width:16px;height:16px;border-radius:50%;background:rgba(0,110,255,.55)}
-  .cap::after{content:'';position:absolute;width:50px;height:50px;border-radius:50%;border:4px solid rgba(255,0,0,.6)}
-  .pc{pointer-events:none;text-shadow:0 2px 3px rgba(0,0,0,.5)}
+  .sel{box-shadow:inset 0 0 0 3px #ffd700}
+  .hintF{box-shadow:inset 0 0 0 3px #00c853}
+  .hintT{box-shadow:inset 0 0 0 3px #00c853}
+  .dot::after{content:'';position:absolute;width:27%;height:27%;border-radius:50%;background:rgba(0,110,255,.58)}
+  .cap::after{content:'';position:absolute;width:84%;height:84%;border-radius:50%;border:3px solid rgba(255,0,0,.65)}
+  .pc{pointer-events:none;line-height:1;text-shadow:0 2px 3px rgba(0,0,0,.5)}
   .w{color:#fff}.b{color:#111}
-  #panel{width:320px}
-  button{margin:4px 2px;padding:8px 10px;font-size:14px;cursor:pointer;border:none;border-radius:6px;background:#3a6ea5;color:#fff}
-  button:hover{background:#4a7ec5}
-  select{padding:6px;font-size:14px}
+  #panel{width:min(100%,calc(var(--sq) * 8 + 8px));flex:0 1 340px}
+  .btn-row{display:flex;flex-wrap:wrap;gap:6px}
+  button{
+    flex:1 1 auto;min-height:44px;padding:8px 10px;font-size:14px;cursor:pointer;
+    border:none;border-radius:6px;background:#3a6ea5;color:#fff;
+    touch-action:manipulation;-webkit-tap-highlight-color:transparent
+  }
+  button:active{background:#5287bf}
+  @media (hover:hover){button:hover{background:#4a7ec5}}
+  .opts{margin-top:10px;display:flex;flex-wrap:wrap;align-items:center;gap:10px;font-size:14px}
+  select{min-height:40px;padding:6px 8px;font-size:14px;border-radius:6px;background:#2e2e2e;color:#eee;border:1px solid #555}
+  label{display:inline-flex;align-items:center;gap:6px;min-height:40px;cursor:pointer}
   #team{margin-top:10px;font-size:15px;font-weight:bold;color:#9cf}
-  #status{margin-top:8px;font-size:15px;min-height:44px;line-height:1.35}
+  #status{margin-top:6px;font-size:15px;min-height:40px;line-height:1.35}
   #thinking{color:#ffd700;min-height:20px}
-  #eval{margin-top:6px;color:#9cf}
-  label{font-size:14px}
+  #eval{margin-top:4px;color:#9cf;word-break:break-word}
 </style>
 </head>
 <body>
 <h1>Chess Genius Assistant</h1>
 <div id="wrap">
-  <div id="board"></div>
+  <div id="board" role="grid" aria-label="Chessboard"></div>
   <div id="panel">
-    <div>
-      <button onclick="newGame()">New Game</button>
-      <button onclick="setTeam('w')">I'm White</button>
-      <button onclick="setTeam('b')">I'm Black</button><br>
-      <button onclick="hint()">Hint (best move)</button>
-      <button onclick="undoMove()">Undo</button>
+    <div class="btn-row">
+      <button type="button" onclick="newGame()">New Game</button>
+      <button type="button" onclick="setTeam('w')">I'm White</button>
+      <button type="button" onclick="setTeam('b')">I'm Black</button>
+      <button type="button" onclick="hint()">Hint (best move)</button>
+      <button type="button" onclick="undoMove()">Undo</button>
     </div>
-    <div style="margin-top:8px">
-      Strength:
-      <select id="depth">
-        <option value="2">Easy (depth 2)</option>
-        <option value="3" selected>Normal (depth 3)</option>
-        <option value="4">Hard (depth 4)</option>
-        <option value="5">Genius (depth 5, slow)</option>
-      </select>
-      &nbsp;<label><input type="checkbox" id="autoHint"> Auto-hint each turn</label>
+    <div class="opts">
+      <span>Strength:
+        <select id="depth">
+          <option value="2">Easy (depth 2)</option>
+          <option value="3" selected>Normal (depth 3)</option>
+          <option value="4">Hard (depth 4)</option>
+          <option value="5">Genius (depth 5, slow)</option>
+        </select>
+      </span>
+      <label><input type="checkbox" id="autoHint"> Auto-hint each turn</label>
     </div>
     <div id="team">Your team: auto-detect</div>
     <div id="status"></div>
