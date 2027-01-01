@@ -72,6 +72,7 @@
           <option value="3" selected>Normal (depth 3)</option>
           <option value="4">Hard (depth 4)</option>
           <option value="5">Genius (iterative + mate search)</option>
+          <option value="6">Grandmaster (ultra-precise &amp; fast)</option>
         </select>
       </span>
       <label><input type="checkbox" id="autoHint"> Auto-hint each turn</label>
@@ -218,7 +219,7 @@ function genMoves(s){
   return res.filter(m=>!inCheck(applyMove(s,m).b,s.turn));
 }
 
-/* ---------- Web Worker Engine (Iterative Deepening + TT + PVS + LMR + QSearch + Mate Distance) ---------- */
+/* ---------- Web Worker Engine (NMP + Check Ext + Aspiration + History + TT + PVS + LMR + QSearch + Progressive Hints) ---------- */
 function createEngineWorker(){
   const code = `
 "use strict";
@@ -245,14 +246,12 @@ const ORTH=[[1,0],[-1,0],[0,1],[0,-1]];
 const MATE=100000, MATE_THRESH=90000;
 const EXACT=0, LOWER=1, UPPER=2;
 
-// Deterministic Zobrist-like 32-bit dual hash
 const Z_PIECE=new Uint32Array(64*12);
 const Z_SIDE=new Uint32Array(1);
 const Z_EP=new Uint32Array(65);
 const Z_CR=new Uint32Array(16);
 let seed=0x12345678;
 function rng(){seed^=seed<<13;seed^=seed>>>17;seed^=seed<<5;return seed>>>0;}
-const PIECES='PNBRQKpnbrqk';
 const P_IDX={P:0,N:1,B:2,R:3,Q:4,K:5,p:6,n:7,b:8,r:9,q:10,k:11};
 for(let i=0;i<Z_PIECE.length;i++)Z_PIECE[i]=rng();
 Z_SIDE[0]=rng();
@@ -279,11 +278,11 @@ const ttScore=new Int32Array(TT_SIZE);
 const ttMove=new Array(TT_SIZE);
 
 const killers=Array.from({length:64},()=>[null,null]);
-let nodes=0, deadline=0, aborted=false;
+const historyTbl=new Int32Array(64*64);
+let nodes=0, deadline=0, aborted=false, useGM=false;
 
 function isWhite(p){return p!=='.'&&p===p.toUpperCase();}
 function mirror(i){const r=i>>3,c=i&7;return (7-r)*8+c;}
-function moveKey(m){return m?(m.f<<12)|(m.t<<6)|(m.pr?m.pr.charCodeAt(0):0):0;}
 function sameMove(a,b){return a&&b&&a.f===b.f&&a.t===b.t&&a.pr===b.pr;}
 
 function attacked(b,sq,byWhite){
@@ -377,14 +376,46 @@ function genMoves(s,capturesOnly=false){
 }
 
 function evaluate(s){
-  let score=0;
+  let score=0, wb=0, bb=0;
+  const b=s.b;
   for(let i=0;i<64;i++){
-    const p=s.b[i]; if(p==='.')continue;
+    const p=b[i]; if(p==='.')continue;
     const w=isWhite(p), t=p.toLowerCase();
     const v=VAL[t]+PST[t][w?i:mirror(i)];
     score+=w?v:-v;
+    if(useGM){
+      if(p==='B')wb++; else if(p==='b')bb++;
+      else if(p==='P'||p==='p'){
+        const r=i>>3, c=i&7, adv=w?(6-r):(r-1);
+        if(adv>=3){
+          let passed=true;
+          const dr=w?-1:1;
+          for(let rr=r+dr;rr>=0&&rr<8&&passed;rr+=dr){
+            for(let cc=Math.max(0,c-1);cc<=Math.min(7,c+1);cc++){
+              const q=b[rr*8+cc];
+              if(w?q==='p':q==='P'){passed=false;break;}
+            }
+          }
+          if(passed){const bonus=adv*adv*4; score+=w?bonus:-bonus;}
+        }
+      }
+    }
+  }
+  if(useGM){
+    if(wb>=2)score+=30;
+    if(bb>=2)score-=30;
   }
   return s.turn==='w'?score:-score;
+}
+
+function hasNonPawnMaterial(s){
+  const w=s.turn==='w', b=s.b;
+  for(let i=0;i<64;i++){
+    const p=b[i]; if(p==='.'||isWhite(p)!==w)continue;
+    const u=p.toUpperCase();
+    if(u!=='P'&&u!=='K')return true;
+  }
+  return false;
 }
 
 function scoreMove(s,m,ttM,ply){
@@ -400,21 +431,21 @@ function scoreMove(s,m,ttM,ply){
     if(sameMove(m,k[0]))return 400000;
     if(sameMove(m,k[1]))return 390000;
   }
-  return 0;
+  return historyTbl[m.f*64+m.t];
 }
 
-function qsearch(s,alpha,beta,qply){
+function qsearch(s,alpha,beta){
   nodes++;
   if((nodes&2047)===0&&performance.now()>deadline){aborted=true;return alpha;}
   const standPat=evaluate(s);
   if(standPat>=beta)return beta;
-  if(standPat+975<alpha)return alpha; // delta pruning
+  if(standPat+975<alpha)return alpha;
   if(standPat>alpha)alpha=standPat;
   const caps=genMoves(s,true);
   caps.sort((a,b)=>scoreMove(s,b,null,0)-scoreMove(s,a,null,0));
   for(const m of caps){
     const ns=applyMove(s,m);
-    const sc=-qsearch(ns,-beta,-alpha,qply+1);
+    const sc=-qsearch(ns,-beta,-alpha);
     if(aborted)return alpha;
     if(sc>=beta)return beta;
     if(sc>alpha)alpha=sc;
@@ -422,7 +453,7 @@ function qsearch(s,alpha,beta,qply){
   return alpha;
 }
 
-function search(s,depth,ply,alpha,beta,pvNode){
+function search(s,depth,ply,alpha,beta,pvNode,allowNull){
   nodes++;
   if((nodes&2047)===0&&performance.now()>deadline){aborted=true;return alpha;}
   const alphaOrig=alpha;
@@ -434,19 +465,29 @@ function search(s,depth,ply,alpha,beta,pvNode){
     let sc=ttScore[idx];
     if(sc>MATE_THRESH)sc-=ply; else if(sc<-MATE_THRESH)sc+=ply;
     const fl=ttFlag[idx];
-    if(fl===EXACT)return sc;
-    if(fl===LOWER&&sc>alpha)alpha=sc;
-    else if(fl===UPPER&&sc<beta)beta=sc;
-    if(alpha>=beta)return sc;
+    if(!pvNode){
+      if(fl===EXACT)return sc;
+      if(fl===LOWER&&sc>alpha)alpha=sc;
+      else if(fl===UPPER&&sc<beta)beta=sc;
+      if(alpha>=beta)return sc;
+    }
   }
 
   const chk=inCheck(s.b,s.turn);
-  if(depth<=0)return qsearch(s,alpha,beta,0);
+  if(useGM&&chk&&ply<24)depth++; // check extension
+  if(depth<=0)return qsearch(s,alpha,beta);
+
+  // Null-move pruning (Grandmaster mode)
+  if(useGM&&allowNull&&!pvNode&&!chk&&depth>=3&&Math.abs(beta)<MATE_THRESH&&hasNonPawnMaterial(s)){
+    const R=depth>=6?3:2;
+    const ns={b:s.b,turn:s.turn==='w'?'b':'w',cr:s.cr,ep:-1};
+    const sc=-search(ns,depth-1-R,ply+1,-beta,-beta+1,false,false);
+    if(aborted)return alpha;
+    if(sc>=beta)return beta;
+  }
 
   const moves=genMoves(s);
-  if(moves.length===0){
-    return chk?(-MATE+ply):0;
-  }
+  if(moves.length===0)return chk?(-MATE+ply):0;
   moves.sort((a,b)=>scoreMove(s,b,ttM,ply)-scoreMove(s,a,ttM,ply));
 
   let best=-Infinity, bestM=moves[0];
@@ -456,15 +497,15 @@ function search(s,depth,ply,alpha,beta,pvNode){
     const isCap=m.ep||s.b[m.t]!=='.'||m.pr;
     let sc;
     if(i===0){
-      sc=-search(ns,depth-1,ply+1,-beta,-alpha,pvNode);
+      sc=-search(ns,depth-1,ply+1,-beta,-alpha,pvNode,true);
     }else{
       let red=0;
       if(depth>=3&&i>=3&&!chk&&!isCap){
-        red=1+(depth>=5&&i>=7?1:0);
+        red=1+(depth>=5&&i>=7?1:0)+(useGM&&depth>=7&&i>=12?1:0);
       }
-      sc=-search(ns,depth-1-red,ply+1,-alpha-1,-alpha,false);
+      sc=-search(ns,depth-1-red,ply+1,-alpha-1,-alpha,false,true);
       if(!aborted&&sc>alpha&&(red>0||!pvNode)){
-        sc=-search(ns,depth-1,ply+1,-beta,-alpha,true);
+        sc=-search(ns,depth-1,ply+1,-beta,-alpha,true,true);
       }
     }
     if(aborted)return best===-Infinity?alpha:best;
@@ -474,6 +515,7 @@ function search(s,depth,ply,alpha,beta,pvNode){
       if(!isCap){
         killers[ply][1]=killers[ply][0];
         killers[ply][0]=m;
+        historyTbl[m.f*64+m.t]+=depth*depth;
       }
     }
     if(alpha>=beta)break;
@@ -494,47 +536,63 @@ function search(s,depth,ply,alpha,beta,pvNode){
 }
 
 self.onmessage=function(e){
-  const {id,s,maxDepth,timeMs}=e.data;
+  const {id,s,maxDepth,timeMs,gm,progressive}=e.data;
+  useGM=!!gm;
   nodes=0; aborted=false;
   deadline=performance.now()+timeMs;
   for(let i=0;i<killers.length;i++){killers[i][0]=null;killers[i][1]=null;}
+  for(let i=0;i<historyTbl.length;i++)historyTbl[i]>>=1;
 
   const rootMoves=genMoves(s);
   if(!rootMoves.length){
-    self.postMessage({id,move:null,score:0,depth:0,nodes:0,timeMs:0});
+    self.postMessage({id,done:true,move:null,score:0,depth:0,nodes:0,timeMs:0});
     return;
   }
   const t0=performance.now();
-  let bestMove=rootMoves[0], bestScore=-Infinity, completedDepth=0;
+  let bestMove=rootMoves[0], bestScore=0, completedDepth=0;
 
   for(let d=1;d<=maxDepth;d++){
     rootMoves.sort((a,b)=>sameMove(a,bestMove)?-1:(sameMove(b,bestMove)?1:scoreMove(s,b,bestMove,0)-scoreMove(s,a,bestMove,0)));
-    let alpha=-MATE*2, beta=MATE*2, curBest=rootMoves[0], curScore=-Infinity, depthAborted=false;
-    for(let i=0;i<rootMoves.length;i++){
-      const m=rootMoves[i];
-      const ns=applyMove(s,m);
-      let sc;
-      if(i===0) sc=-search(ns,d-1,1,-beta,-alpha,true);
-      else{
-        sc=-search(ns,d-1,1,-alpha-1,-alpha,false);
-        if(!aborted&&sc>alpha) sc=-search(ns,d-1,1,-beta,-alpha,true);
+    let alpha=-MATE*2, beta=MATE*2;
+    if(useGM&&d>=4&&Math.abs(bestScore)<MATE_THRESH){
+      alpha=bestScore-60; beta=bestScore+60;
+    }
+    let curBest=rootMoves[0], curScore=-Infinity, depthAborted=false;
+    for(let tries=0;tries<2;tries++){
+      curBest=rootMoves[0]; curScore=-Infinity;
+      for(let i=0;i<rootMoves.length;i++){
+        const m=rootMoves[i];
+        const ns=applyMove(s,m);
+        let sc;
+        if(i===0) sc=-search(ns,d-1,1,-beta,-alpha,true,true);
+        else{
+          sc=-search(ns,d-1,1,-alpha-1,-alpha,false,true);
+          if(!aborted&&sc>alpha) sc=-search(ns,d-1,1,-beta,-alpha,true,true);
+        }
+        if(aborted){depthAborted=true;break;}
+        if(sc>curScore){curScore=sc;curBest=m;}
+        if(sc>alpha)alpha=sc;
       }
-      if(aborted){depthAborted=true;break;}
-      if(sc>curScore){curScore=sc;curBest=m;}
-      if(sc>alpha)alpha=sc;
+      if(depthAborted)break;
+      if(curScore<=alpha||curScore>=beta){alpha=-MATE*2;beta=MATE*2;}
+      else break;
     }
     if(depthAborted)break;
     bestMove=curBest;
     bestScore=curScore;
     completedDepth=d;
-    // Stop early if a forced mate is already found at this depth
-    if(Math.abs(bestScore)>MATE_THRESH && d>=3)break;
+    const elapsed=Math.max(1,Math.round(performance.now()-t0));
+    const whiteScore=s.turn==='w'?bestScore:-bestScore;
+    if(progressive&&d>=2){
+      self.postMessage({id,done:false,move:bestMove,score:whiteScore,depth:completedDepth,nodes,timeMs:elapsed});
+    }
+    if(Math.abs(bestScore)>MATE_THRESH&&d>=3)break;
     if(performance.now()>deadline*0.85&&d>=2)break;
   }
 
   const elapsed=Math.max(1,Math.round(performance.now()-t0));
   const whiteScore=s.turn==='w'?bestScore:-bestScore;
-  self.postMessage({id,move:bestMove,score:whiteScore,depth:completedDepth,nodes,timeMs:elapsed});
+  self.postMessage({id,done:true,move:bestMove,score:whiteScore,depth:completedDepth,nodes,timeMs:elapsed});
 };
 `;
   const blob=new Blob([code],{type:'application/javascript'});
@@ -608,28 +666,32 @@ function formatEval(score){
 function hint(){
   if(busy||gameOver)return;
   busy=true;
-  const depth=parseInt(document.getElementById('depth').value,10);
-  const timeMs=depth===5?3200:depth===4?1500:depth===3?700:300;
-  thinkEl.textContent=depth===5?'Genius searching (iterative mate)...':'Thinking...';
+  const level=parseInt(document.getElementById('depth').value,10);
+  const isGM=level===6;
+  const timeMs=isGM?4500:level===5?3200:level===4?1500:level===3?700:300;
+  const maxDepth=isGM?12:level===5?8:level;
+  thinkEl.textContent=isGM?'Grandmaster refining hint...':level===5?'Genius searching (iterative mate)...':'Thinking...';
 
   const id=++reqId;
   const w=ensureWorker();
   const handler=(ev)=>{
     if(ev.data.id!==id)return;
-    w.removeEventListener('message',handler);
-    const {move,score,depth:d,nodes,timeMs:ms}=ev.data;
-    hintMove=move;
-    thinkEl.textContent='';
-    if(hintMove){
+    const {done,move,score,depth:d,nodes,timeMs:ms}=ev.data;
+    if(move){
+      hintMove=move;
       const p=st.b[hintMove.f].toUpperCase();
       const nps=Math.round((nodes/ms)*1000);
       evalEl.textContent=`Best: ${NAME[p]} ${sqName(hintMove.f)} → ${sqName(hintMove.t)} | ${formatEval(score)} | d${d} · ${nodes.toLocaleString()}n · ${nps.toLocaleString()} n/s`;
+      render();
     }
-    busy=false;
-    render();
+    if(done){
+      w.removeEventListener('message',handler);
+      thinkEl.textContent='';
+      busy=false;
+    }
   };
   w.addEventListener('message',handler);
-  w.postMessage({id,s:st,maxDepth:depth===5?8:depth,timeMs});
+  w.postMessage({id,s:st,maxDepth,timeMs,gm:isGM,progressive:isGM});
 }
 function onSquareClick(i){
   if(busy||gameOver)return;
