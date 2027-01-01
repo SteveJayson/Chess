@@ -59,7 +59,7 @@
   <div id="board" role="grid" aria-label="Chessboard"></div>
   <div id="panel">
     <div class="btn-row">
-      <button type="button" onclick="newGame()">New Game</button>
+      <button type="button" onclick="confirmNewGame()">New Game</button>
       <button type="button" onclick="setTeam('w')">I'm White</button>
       <button type="button" onclick="setTeam('b')">I'm Black</button>
       <button type="button" onclick="hint()">Hint (best move)</button>
@@ -219,7 +219,7 @@ function genMoves(s){
   return res.filter(m=>!inCheck(applyMove(s,m).b,s.turn));
 }
 
-/* ---------- Web Worker Engine (NMP + Check Ext + Aspiration + History + TT + PVS + LMR + QSearch + Progressive Hints) ---------- */
+/* ---------- Web Worker Engine ---------- */
 function createEngineWorker(){
   const code = `
 "use strict";
@@ -474,10 +474,9 @@ function search(s,depth,ply,alpha,beta,pvNode,allowNull){
   }
 
   const chk=inCheck(s.b,s.turn);
-  if(useGM&&chk&&ply<24)depth++; // check extension
+  if(useGM&&chk&&ply<24)depth++;
   if(depth<=0)return qsearch(s,alpha,beta);
 
-  // Null-move pruning (Grandmaster mode)
   if(useGM&&allowNull&&!pvNode&&!chk&&depth>=3&&Math.abs(beta)<MATE_THRESH&&hasNonPawnMaterial(s)){
     const R=depth>=6?3:2;
     const ns={b:s.b,turn:s.turn==='w'?'b':'w',cr:s.cr,ep:-1};
@@ -608,6 +607,13 @@ function ensureWorker(){
 }
 
 /* ---------- UI ---------- */
+function confirmNewGame(){
+  if(history.length>0){
+    const ok=window.confirm('Start a new game? Your current moves will be lost.');
+    if(!ok)return;
+  }
+  newGame();
+}
 function newGame(){
   const start=
     "rnbqkbnr"+
